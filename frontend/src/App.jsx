@@ -134,19 +134,33 @@ export default function App() {
       setError("");
       setOutputVisible(false);
       try {
-        const res = await fetch(`${API_BASE}/translate`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text }),
-        });
-        if (!res.ok) throw new Error("Failed");
+        let res;
+        try {
+          res = await fetch(`${API_BASE}/translate`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text }),
+          });
+        } catch {
+          throw new Error(
+            "Can't reach the translation server. Check that it is running and try again.",
+          );
+        }
+        if (!res.ok) {
+          const body = await res.json().catch(() => null);
+          throw new Error(
+            typeof body?.detail === "string"
+              ? body.detail
+              : `The translation server returned an error (${res.status}).`,
+          );
+        }
         const data = await res.json();
         setOutput(data.translation || "");
         setConfidence(data.confidence ?? null);
         setMatchedRoman(data.matched_roman || "");
         setTimeout(() => setOutputVisible(true), 50);
-      } catch {
-        setError("Backend not running yet. Start the Python server first.");
+      } catch (err) {
+        setError(err.message);
         setOutput("");
         setConfidence(null);
         setMatchedRoman("");

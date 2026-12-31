@@ -4,7 +4,10 @@ from pydantic import BaseModel
 import torch
 from transformers import MarianMTModel, MarianTokenizer
 import pandas as pd
+import logging
 import os
+
+logger = logging.getLogger("uvicorn.error")
 
 app = FastAPI(title="Synctype Khmer Translator API", version="1.0.0")
 
@@ -34,11 +37,17 @@ model = None
 tokenizer = None
 device = None
 
+class ModelUnavailableError(RuntimeError):
+    """The model files are missing or could not be read."""
+
 def load_model():
     global model, tokenizer, device
     if model is None:
-        m = MarianMTModel.from_pretrained(MODEL_PATH)
-        t = MarianTokenizer.from_pretrained(MODEL_PATH)
+        try:
+            m = MarianMTModel.from_pretrained(MODEL_PATH)
+            t = MarianTokenizer.from_pretrained(MODEL_PATH)
+        except OSError as e:
+            raise ModelUnavailableError(f"AI model is not available: {e}") from e
         d = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         m = m.to(d)
         m.eval()
@@ -50,13 +59,16 @@ def load_model():
 # ------------------------------------
 CSV_PATH = "./combined_dataset_v2.csv"
 lookup: dict = {}
+max_phrase_words = 1  # Longest dictionary entry, in words
 
 def load_lookup():
-    global lookup
+    global lookup, max_phrase_words
     if not lookup and os.path.exists(CSV_PATH):
         df = pd.read_csv(CSV_PATH)
         for _, row in df.iterrows():
-            lookup[str(row["roman"]).strip().lower()] = str(row["khmer"]).strip()
+            roman = " ".join(str(row["roman"]).lower().split())
+            lookup[roman] = str(row["khmer"]).strip()
+        max_phrase_words = max((len(k.split()) for k in lookup), default=1)
     return lookup
 
 # ------------------------------------
@@ -99,16 +111,42 @@ def predict(text: str) -> str:
 # ------------------------------------
 # Hybrid Prediction
 # ------------------------------------
-def hybrid_predict(sentence: str) -> str:
+def hybrid_translate(sentence: str) -> tuple[str, list[str]]:
+    """Translate using the longest dictionary phrases first, then the model.
+
+    Words that are not in the dictionary are kept as typed when the model is
+    unavailable. Returns the translation and the dictionary entries matched.
+    """
     lkp = load_lookup()
-    words = sentence.lower().split()
-    result = []
-    for w in words:
-        if w in lkp:
-            result.append(lkp[w])
+    original = sentence.split()
+    words = [w.lower() for w in original]
+    result = ""
+    matched = []
+    model_available = True
+    i = 0
+    while i < len(words):
+        for size in range(min(max_phrase_words, len(words) - i), 0, -1):
+            phrase = " ".join(words[i:i + size])
+            if phrase in lkp:
+                result += lkp[phrase]
+                matched.append(phrase)
+                i += size
+                break
         else:
-            result.append(predict(w))
-    return "".join(result)
+            translated = None
+            if model_available:
+                try:
+                    translated = predict(words[i])
+                except ModelUnavailableError as e:
+                    logger.warning("Keeping unknown words untranslated. %s", e)
+                    model_available = False
+            # Spaces keep untranslated words readable next to Khmer text
+            result += f" {original[i]} " if translated is None else translated
+            i += 1
+    return " ".join(result.split()), matched
+
+def hybrid_predict(sentence: str) -> str:
+    return hybrid_translate(sentence)[0]
 
 # ------------------------------------
 # Request / Response schemas
@@ -158,6 +196,9 @@ def translate(body: TranslateRequest):
             result = predict(text)
         else:
             result = hybrid_predict(text)
+    except ModelUnavailableError as e:
+        logger.error("%s", e)
+        raise HTTPException(status_code=503, detail="The AI model is not available.")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Translation error: {str(e)}")
 
@@ -171,33 +212,17 @@ def translate_new(body: TranslateRequestNew):
         raise HTTPException(status_code=400, detail="Text must not be empty.")
 
     try:
-        # Use hybrid mode by default
-        lkp = load_lookup()
         words = text.lower().split()
-        
-        # Check if we have a direct match in dictionary
-        matched_roman = ""
-        confidence = None
-        
-        # If it's a single word and in dictionary, set high confidence
-        if len(words) == 1 and words[0] in lkp:
-            result = lkp[words[0]]
-            matched_roman = words[0]
+        result, matched = hybrid_translate(text)
+        matched_roman = ", ".join(matched)
+
+        if matched == [" ".join(words)]:
+            # The whole input is one dictionary entry
             confidence = 0.95
         else:
-            # Use hybrid prediction
-            result = hybrid_predict(text)
-            # Calculate rough confidence based on dictionary matches
-            matches = sum(1 for w in words if w in lkp)
-            if len(words) > 0:
-                confidence = matches / len(words)
-            else:
-                confidence = 0.5
-            
-            # Try to find the closest match in dictionary
-            if words and words[0] in lkp:
-                matched_roman = words[0]
-            
+            # Rough confidence: share of words covered by the dictionary
+            confidence = sum(len(m.split()) for m in matched) / len(words)
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Translation error: {str(e)}")
 
